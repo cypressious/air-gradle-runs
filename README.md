@@ -2,6 +2,8 @@
 
 An Air app that shows the progress of the Gradle builds that agents start, in a tool window.
 
+<img src="screenshot.png" width="360" alt="The Gradle Runs tool window with two running and three finished builds">
+
 ## Install
 
 1. Copy `gradle-runs.yaml` and the `gradle-runs` folder into `~/.air/apps/`.
