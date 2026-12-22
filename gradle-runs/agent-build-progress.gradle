@@ -1,0 +1,222 @@
+// Writes the progress of Gradle builds that agents start, for the Air app "Gradle Runs" (~/.air/apps/gradle-runs.yaml).
+// The environment is read at execution time only, so it is no configuration cache input.
+
+import groovy.json.JsonOutput
+import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+import org.gradle.build.event.BuildEventsListenerRegistry
+import org.gradle.tooling.events.FinishEvent
+import org.gradle.tooling.events.OperationCompletionListener
+import org.gradle.tooling.events.task.TaskFailureResult
+import org.gradle.tooling.events.task.TaskFinishEvent
+import org.gradle.tooling.events.task.TaskSkippedResult
+import org.gradle.tooling.events.task.TaskSuccessResult
+
+import javax.inject.Inject
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+abstract class AgentBuildProgressService implements BuildService<Params>, OperationCompletionListener, AutoCloseable {
+    interface Params extends BuildServiceParameters {
+        ListProperty<String> getTaskNames()
+        Property<String> getRootDir()
+        // One entry for each task of the graph, in execution order: its path, then the paths of its dependencies, split by tabs.
+        ListProperty<String> getGraph()
+    }
+
+    private final long createdAt = System.currentTimeMillis()
+    private Integer total
+    private boolean ready
+    private Map<String, List<String>> dependencies
+    private final Set<String> finished = new HashSet<>()
+    private boolean started
+    private File file
+    private Map state
+    private long lastWrite = 0
+    private ScheduledExecutorService flusher
+    private boolean flushPending
+
+    AgentBuildProgressService() {
+        // On a configuration cache hit, the graph comes from the cache. On a miss, graphReady() gives it.
+        def graph = parameters.graph.getOrElse([])
+        if (!graph.isEmpty()) graphReady(graph)
+    }
+
+    synchronized void graphReady(List<String> graph) {
+        dependencies = new LinkedHashMap<>()
+        for (String line : graph) {
+            def parts = line.split("\t") as List<String>
+            dependencies.put(parts[0], parts.subList(1, parts.size()))
+        }
+        total = dependencies.size()
+        ready = true
+    }
+
+    // The tasks that did not finish but whose dependencies did. Gradle gives no public start event, so this is the best guess.
+    private List<String> runningTasks() {
+        def result = []
+        for (Map.Entry<String, List<String>> entry : dependencies.entrySet()) {
+            if (finished.contains(entry.key)) continue
+            boolean canRun = true
+            for (String dependency : entry.value) {
+                if (!finished.contains(dependency) && dependencies.containsKey(dependency)) {
+                    canRun = false
+                    break
+                }
+            }
+            if (canRun) result.add(entry.key)
+        }
+        return result
+    }
+
+    // Runs at the first task of the task graph, after the configuration cache entry is stored.
+    // So the environment reads here are no configuration cache inputs.
+    private void start() {
+        started = true
+        def claudeSession = System.getenv("CLAUDE_CODE_SESSION_ID")
+        def airSession = System.getenv("AIR_SESSION_ID")
+        def agent = System.getenv("AI_AGENT")
+        if (!claudeSession && !airSession && !agent) return
+        def id = UUID.randomUUID().toString()
+        file = new File(runsDir(), id + ".json")
+        state = [
+            id             : id,
+            state          : "running",
+            agent          : agent ?: (claudeSession ? "claude" : null),
+            claudeSessionId: claudeSession,
+            airSessionId   : airSession,
+            rootDir        : parameters.rootDir.getOrNull(),
+            tasks          : parameters.taskNames.getOrElse([]),
+            total          : total,
+            done           : 0,
+            upToDate       : 0,
+            fromCache      : 0,
+            skipped        : 0,
+            failed         : [],
+            lastTask       : null,
+            running        : [],
+            runningCount   : 0,
+            pid            : ProcessHandle.current().pid(),
+            startedAt      : createdAt,
+            updatedAt      : createdAt,
+            endedAt        : null,
+        ]
+    }
+
+    private static File runsDir() {
+        def home = System.getProperty("user.home")
+        def os = System.getProperty("os.name").toLowerCase()
+        def base
+        if (os.contains("win")) base = System.getenv("LOCALAPPDATA") ?: home + "/AppData/Local"
+        else if (os.contains("mac")) base = home + "/Library/Application Support"
+        else base = System.getenv("XDG_STATE_HOME") ?: home + "/.local/state"
+        return new File(base, "gradle-runs/runs")
+    }
+
+    @Override
+    synchronized void onFinish(FinishEvent event) {
+        if (!ready || !(event instanceof TaskFinishEvent)) return
+        if (!started) start()
+        if (state == null) return
+        def result = event.result
+        def path = event.descriptor.taskPath
+        finished.add(path)
+        state.done++
+        state.lastTask = path
+        if (result instanceof TaskFailureResult) state.failed << path
+        else if (result instanceof TaskSkippedResult) state.skipped++
+        else if (result instanceof TaskSuccessResult) {
+            if (result.upToDate) state.upToDate++
+            if (result.fromCache) state.fromCache++
+        }
+        def now = System.currentTimeMillis()
+        if (now - lastWrite >= 500 || result instanceof TaskFailureResult) write()
+        else scheduleFlush()
+    }
+
+    // Writes a throttled update later, so the file does not stay behind while a long task runs.
+    private void scheduleFlush() {
+        if (flushPending) return
+        flushPending = true
+        if (flusher == null) {
+            flusher = Executors.newSingleThreadScheduledExecutor { Runnable r ->
+                def thread = new Thread(r, "agent-build-progress")
+                thread.daemon = true
+                thread
+            }
+        }
+        flusher.schedule({ flush() } as Runnable, 500, TimeUnit.MILLISECONDS)
+    }
+
+    synchronized void flush() {
+        flushPending = false
+        if (state.state == "running") write()
+    }
+
+    @Override
+    synchronized void close() {
+        flusher?.shutdownNow()
+        if (state == null) return
+        state.state = state.failed ? "failed" : "success"
+        state.running = []
+        state.runningCount = 0
+        state.endedAt = System.currentTimeMillis()
+        write()
+    }
+
+    private void write() {
+        try {
+            if (state.state == "running") {
+                def running = runningTasks()
+                state.running = running.size() > 5 ? running.subList(0, 5) : running
+                state.runningCount = running.size()
+            }
+            def now = System.currentTimeMillis()
+            state.updatedAt = now
+            lastWrite = now
+            file.parentFile.mkdirs()
+            def tmp = new File(file.parentFile, file.name + ".tmp")
+            tmp.text = JsonOutput.toJson(state)
+            Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }
+        catch (Exception ignored) {
+            // Progress is best effort. It never fails the build.
+        }
+    }
+}
+
+abstract class AgentBuildProgressPlugin implements Plugin<Gradle> {
+    @Inject
+    abstract BuildEventsListenerRegistry getRegistry()
+
+    @Inject
+    abstract ObjectFactory getObjects()
+
+    @Override
+    void apply(Gradle gradle) {
+        if (gradle.parent != null) return
+        def graphLines = objects.listProperty(String)
+        def rootDir = objects.property(String)
+        rootDir.set(gradle.startParameter.currentDir.absolutePath)
+        gradle.settingsEvaluated { settings -> rootDir.set(settings.rootDir.absolutePath) }
+        def service = gradle.sharedServices.registerIfAbsent("agentBuildProgress", AgentBuildProgressService) { spec ->
+            spec.parameters.taskNames.set(gradle.startParameter.taskNames)
+            spec.parameters.rootDir.set(rootDir)
+            spec.parameters.graph.set(graphLines)
+        }
+        gradle.taskGraph.whenReady { graph ->
+            def lines = graph.allTasks.collect { task -> ([task.path] + graph.getDependencies(task).collect { it.path }).join("\t") }
+            graphLines.set(lines)
+            service.get().graphReady(lines)
+        }
+        registry.onTaskCompletion(service)
+    }
+}
+
+apply plugin: AgentBuildProgressPlugin

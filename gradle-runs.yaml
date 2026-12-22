@@ -1,0 +1,19 @@
+format: 1
+id: gradle-runs
+name: Gradle Runs
+description: Shows the progress of the Gradle builds that agents start. Its Gradle hook, an init script, records them.
+icon: gradle-runs/icon.svg
+server:
+  command: node
+  args: [./gradle-runs/server.mjs]
+covers: [gradle-runs/page.html, gradle-runs/agent-build-progress.gradle]
+views:
+  main:
+    resource: ui://gradle-runs/main
+    place: toolWindow
+    toolWindow:
+      anchor: right
+      title: Gradle Runs
+ide: [sessions]
+agent:
+  tools: model

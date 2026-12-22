@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en" class="loading">
+<head>
+<meta charset="utf-8">
+<title>Gradle Runs</title>
+<style>
+  html.loading body { visibility: hidden; }
+  [hidden] { display: none !important; }
+  body { margin: 0; padding: 8px 12px 12px; }
+  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .bar .summary { flex: 1; min-width: 0; color: var(--color-text-secondary); }
+  h2, .section-title { margin: 12px 0 4px; font-size: 1em; font-weight: 600; }
+  .section-title { cursor: pointer; }
+  .section-count { margin-left: 4px; font-weight: normal; color: var(--color-text-secondary); }
+  .empty { color: var(--color-text-secondary); margin: 16px 0; }
+  .run { display: block; padding: 6px 0; border-bottom: 1px solid var(--color-border-primary); }
+  .run:last-child { border-bottom: none; }
+  .head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .head svg { flex: none; width: 16px; height: 16px; }
+  .tasks { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 2px 0 0 22px; color: var(--color-text-secondary); }
+  .meta .btn-link { padding: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gr-progress { display: flex; align-items: center; gap: 8px; margin: 4px 0 0 22px; }
+  .gr-track { flex: 1; min-width: 0; height: 4px; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, currentColor 15%, transparent); }
+  .gr-fill { height: 100%; border-radius: 2px; background: var(--air-color-accent); transition: width 0.3s; }
+  .gr-indeterminate .gr-fill { width: 30%; animation: slide 1.2s ease-in-out infinite alternate; }
+  @keyframes slide { from { margin-left: 0; } to { margin-left: 70%; } }
+  .gr-progress .gr-count { flex: none; color: var(--color-text-secondary); }
+  .last { margin: 2px 0 0 22px; color: var(--color-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .failed { margin: 4px 0 0 22px; color: var(--color-text-danger); }
+  .failed ul { margin: 2px 0 0; padding-left: 16px; }
+  .failed li { overflow-wrap: anywhere; }
+  .ok { color: var(--color-text-success); }
+  .bad { color: var(--color-text-danger); }
+  .warn { color: var(--color-text-warning); }
+  .hook { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .hook span { flex: 1; min-width: 0; }
+  .footer { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--color-border-primary); color: var(--color-text-secondary); }
+  .footer .path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spin { color: var(--air-color-accent); animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin, .gr-indeterminate .gr-fill { animation: none; } }
+</style>
+<script id="kit" type="module">
+const root = document.documentElement;
+try {
+  const {htmlKitCss} = await import("/.air/html-kit.js");
+  const own = document.querySelector("style");
+  for (const mode of ["light", "dark"]) {
+    const style = document.createElement("style");
+    const theme = root.dataset.airTheme;
+    style.dataset.airKit = mode;
+    style.media = theme === undefined ? `(prefers-color-scheme: ${mode})` : theme === mode ? "all" : "not all";
+    style.textContent = htmlKitCss(mode === "dark");
+    document.head.insertBefore(style, own);
+  }
+}
+catch (error) {
+  console.warn(`The page has no controls kit: ${error instanceof Error ? error.message : String(error)}`);
+}
+</script>
+</head>
+<body>
+<div class="bar">
+  <span class="summary tabular-nums" id="summary">Loading…</span>
+  <button type="button" class="btn-ghost" id="clear" disabled>Clear finished</button>
+</div>
+<div class="banner banner-error" role="alert" id="failure" hidden><span id="failure-text"></span></div>
+<div class="banner hook" role="status" id="hook" hidden>
+  <span id="hook-text"></span>
+  <button type="button" class="btn-primary" id="install"></button>
+</div>
+<p class="empty" id="empty" hidden>No Gradle build of an agent yet. Builds that agents start appear here.</p>
+<section id="running-section" hidden><h2>Running</h2><div id="running"></div></section>
+<details id="recent-section" hidden>
+  <summary class="section-title">Recent <span class="section-count tabular-nums" id="recent-count"></span></summary>
+  <div id="recent"></div>
+</details>
+<div class="footer" id="footer" hidden>
+  <span class="path" id="hook-path"></span>
+  <button type="button" class="btn-ghost" id="uninstall">Uninstall hook</button>
+</div>
+<script id="bridge" type="module">
+let nextId = 1;
+const waiting = new Map();
+const post = (message) => parent.postMessage({jsonrpc: "2.0", ...message}, "*");
+// A request that the host never answers fails after a while, so the page shows an error, not a blank view.
+const request = (method, params, timeout = 15000) => new Promise((resolve, reject) => {
+  const id = nextId++;
+  const timer = setTimeout(() => {
+    waiting.delete(id);
+    reject(new Error(`The IDE did not answer ${method}. Close and reopen the tool window.`));
+  }, timeout);
+  waiting.set(id, {
+    resolve: (value) => { clearTimeout(timer); resolve(value); },
+    reject: (error) => { clearTimeout(timer); reject(error); },
+  });
+  post({id, method, params});
+});
+const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+
+function applyContext(context) {
+  if (context === null || typeof context !== "object") return;
+  for (const variables of [context.styles?.variables, context["com.jetbrains.air/variables"]]) {
+    for (const [name, value] of Object.entries(variables ?? {})) {
+      if (value === null || value === "") document.documentElement.style.removeProperty(name);
+      else document.documentElement.style.setProperty(name, String(value));
+    }
+  }
+  if (context.theme === "light" || context.theme === "dark") {
+    document.documentElement.dataset.airTheme = context.theme;
+    for (const style of document.querySelectorAll("style[data-air-kit]")) {
+      style.media = style.dataset.airKit === context.theme ? "all" : "not all";
+    }
+  }
+}
+
+function dataOf(result) {
+  if (result?.structuredContent) return result.structuredContent;
+  try {
+    return JSON.parse(result?.content?.find((block) => block.type === "text")?.text ?? "");
+  }
+  catch {
+    return null;
+  }
+}
+
+async function call(name, args = {}) {
+  const result = await request("tools/call", {name, arguments: args});
+  if (result?.isError) throw new Error(result.content?.find((block) => block.type === "text")?.text ?? `${name} failed.`);
+  $("failure").hidden = true;
+  return dataOf(result);
+}
+
+function fail(error) {
+  $("failure-text").textContent = error instanceof Error ? error.message : String(error);
+  $("failure").hidden = false;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+const ICONS = {
+  running: {cls: "spin", label: "Running", paths: ["M8 2.5a5.5 5.5 0 1 1-5.5 5.5"]},
+  success: {cls: "ok", label: "Succeeded", paths: ["M3.5 8.5l3 3 6-7"]},
+  failed: {cls: "bad", label: "Failed", paths: ["M4 4l8 8", "M12 4l-8 8"]},
+  lost: {cls: "warn", label: "Lost: the Gradle daemon stopped before the build ended", paths: ["M8 3v6", "M8 11.5v1"]},
+};
+
+function icon(state) {
+  const spec = ICONS[state] ?? ICONS.lost;
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("class", spec.cls);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", spec.label);
+  for (const d of spec.paths) {
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  const wrap = el("span");
+  wrap.dataset.tooltip = spec.label;
+  wrap.style.display = "inline-flex";
+  wrap.append(svg);
+  return wrap;
+}
+
+function duration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function ago(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+const openFailures = new Set();
+
+function renderRun(run, now) {
+  const row = el("div", "run");
+  const head = el("div", "head");
+  const command = run.tasks.length ? run.tasks.join(" ") : "(default tasks)";
+  const tasks = el("span", "tasks", command);
+  tasks.title = command;
+  head.append(icon(run.state), tasks);
+  row.append(head);
+
+  const meta = el("div", "meta");
+  if (run.project) {
+    const project = el("span", "", run.project);
+    if (run.rootDir) project.title = run.rootDir;
+    meta.append(project);
+  }
+  if (run.session) {
+    const link = el("button", "btn-link", run.session.title || "Session");
+    link.type = "button";
+    link.title = "Open the session";
+    link.addEventListener("click", () => call("open_session", {resource: run.session.resource}).catch(fail));
+    meta.append(link);
+  }
+  else if (run.agent) {
+    meta.append(el("span", "", run.agent));
+  }
+  const end = run.state === "running" ? now : run.endedAt ?? run.updatedAt;
+  const time = el("span", "tabular-nums", run.state === "running"
+    ? duration(end - run.startedAt)
+    : `${duration(end - run.startedAt)}, ${ago(now - end)}`);
+  meta.append(time);
+  row.append(meta);
+
+  const done = run.total ? Math.min(run.done, run.total) : run.done;
+  const tasksDone = run.total ? `${done}/${run.total} tasks` : `${done} tasks`;
+  if (run.state === "running") {
+    const progress = el("div", "gr-progress");
+    const track = el("div", run.total ? "gr-track" : "gr-track gr-indeterminate");
+    const fill = el("div", "gr-fill");
+    track.setAttribute("aria-hidden", "true");
+    if (run.total) {
+      fill.style.width = `${done * 100 / run.total}%`;
+    }
+    track.append(fill);
+    const count = run.total ? `${tasksDone} · ${Math.floor(done * 100 / run.total)}%` : tasksDone;
+    progress.append(track, el("span", "gr-count tabular-nums", count));
+    row.append(progress);
+    if (run.running.length) {
+      const more = run.runningCount - run.running.length;
+      const text = `Running: ${run.running.join(", ")}${more > 0 ? ` +${more}` : ""}`;
+      const now = el("div", "last", text);
+      now.title = run.running.join("\n");
+      row.append(now);
+    }
+    else if (run.lastTask) {
+      const last = el("div", "last", `Last: ${run.lastTask}`);
+      last.title = run.lastTask;
+      row.append(last);
+    }
+  }
+  else {
+    const parts = [tasksDone];
+    if (run.upToDate) parts.push(`${run.upToDate} up-to-date`);
+    if (run.fromCache) parts.push(`${run.fromCache} from cache`);
+    if (run.skipped) parts.push(`${run.skipped} skipped`);
+    if (parts.length) row.append(el("div", "last", parts.join(" · ")));
+  }
+
+  if (run.failed.length) {
+    const details = el("details", "failed");
+    details.open = openFailures.has(run.id);
+    details.addEventListener("toggle", () => details.open ? openFailures.add(run.id) : openFailures.delete(run.id));
+    details.append(el("summary", "", run.failed.length === 1 ? "1 failed task" : `${run.failed.length} failed tasks`));
+    const list = el("ul");
+    for (const path of run.failed) list.append(el("li", "", path));
+    details.append(list);
+    row.append(details);
+  }
+  return row;
+}
+
+let last = null;
+
+function renderHook(hook) {
+  if (!hook) return;
+  const banner = $("hook");
+  banner.hidden = hook.state === "installed";
+  banner.classList.toggle("banner-info", hook.state === "missing");
+  banner.classList.toggle("banner-warning", hook.state === "outdated");
+  $("hook-text").textContent = hook.state === "missing"
+    ? "Builds are not recorded yet. Install the Gradle hook, an init script that records the builds of agents."
+    : "The installed Gradle hook differs from the version of this app.";
+  $("install").textContent = hook.state === "missing" ? "Install hook" : "Update hook";
+  $("footer").hidden = hook.state === "missing";
+  $("hook-path").textContent = `Gradle hook: ${hook.path}`;
+  $("hook-path").title = hook.path;
+}
+
+// Dialogs do not work in the view, so a second click within 4 s confirms the uninstall.
+let uninstallArmed = null;
+
+function disarmUninstall() {
+  clearTimeout(uninstallArmed);
+  uninstallArmed = null;
+  $("uninstall").textContent = "Uninstall hook";
+}
+
+function render(data) {
+  if (data === null || typeof data !== "object" || !Array.isArray(data.runs)) return;
+  last = data;
+  const now = data.now ?? Date.now();
+  const running = data.runs.filter((run) => run.state === "running");
+  const recent = data.runs.filter((run) => run.state !== "running");
+  $("summary").textContent = data.runs.length === 0 ? "" : `${data.counts.running} running · ${data.counts.finished} finished`;
+  $("clear").disabled = data.counts.finished === 0;
+  $("empty").hidden = data.runs.length !== 0;
+  $("running-section").hidden = running.length === 0;
+  $("recent-section").hidden = recent.length === 0;
+  renderHook(data.hook);
+  $("running").replaceChildren(...running.map((run) => renderRun(run, now)));
+  $("recent-count").textContent = String(recent.length);
+  $("recent").replaceChildren(...recent.map((run) => renderRun(run, now)));
+}
+
+let timer = null;
+
+async function poll() {
+  clearTimeout(timer);
+  try {
+    render(await call("runs"));
+  }
+  catch (error) {
+    fail(error);
+  }
+  timer = setTimeout(poll, last?.counts?.running ? 1000 : 5000);
+}
+
+window.addEventListener("message", (event) => {
+  const message = event.data;
+  if (event.source !== parent || message?.jsonrpc !== "2.0") return;
+  if (typeof message.method !== "string") {
+    const pending = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (message.error) pending?.reject(new Error(message.error.message));
+    else pending?.resolve(message.result);
+  }
+  else if (message.id === undefined) {
+    if (message.method === "ui/notifications/host-context-changed") applyContext(message.params);
+  }
+  else if (message.method === "ping") {
+    post({id: message.id, result: {}});
+  }
+  else if (message.method === "ui/resource-teardown") {
+    clearTimeout(timer);
+    post({id: message.id, result: {}});
+  }
+  else {
+    post({id: message.id, error: {code: -32601, message: `The page does not know ${message.method}.`}});
+  }
+});
+
+$("clear").addEventListener("click", () => call("clear_finished").then(render, fail));
+$("install").addEventListener("click", () => call("install_hook").then(render, fail));
+$("uninstall").addEventListener("click", () => {
+  if (uninstallArmed === null) {
+    $("uninstall").textContent = "Click again to uninstall";
+    uninstallArmed = setTimeout(disarmUninstall, 4000);
+    return;
+  }
+  disarmUninstall();
+  call("uninstall_hook").then(render, fail);
+});
+
+try {
+  const init = await request("ui/initialize", {protocolVersion: "2026-01-26", appInfo: {name: "gradle-runs", version: "1"}, appCapabilities: {}}, 5000);
+  applyContext(init?.hostContext);
+  post({method: "ui/notifications/initialized", params: {}});
+}
+catch (error) {
+  fail(error);
+}
+document.documentElement.classList.remove("loading");
+poll();
+</script>
+</body>
+</html>
