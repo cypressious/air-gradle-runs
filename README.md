@@ -31,7 +31,35 @@ It reads those variables at execution time, so they are no configuration cache i
 So a build shows up only when its first task finishes: on a configuration cache miss, after configuration.
 Adding, updating or removing the hook invalidates the configuration cache once.
 
-The app keeps the newest 200 finished builds for up to 7 days, and it shows up to 50 builds.
+## How it works
+
+The app has three parts. The first two share a folder with one JSON file for each build:
+
+```
+Gradle build + hook  --writes-->  JSON files  <--reads--  server.mjs  <--polls--  page.html
+```
+
+1. **The hook** (`agent-build-progress.gradle`) is a Gradle init script. It saves the task graph when Gradle has computed it,
+   and a build service listens for the tasks that finish. The service writes the progress to the JSON file of the build,
+   about twice a second at most, but at once when a task fails or the build ends. An error in a write never fails the build.
+2. **The server** (`server.mjs`) is an MCP server that Air starts. It has no dependencies.
+   It reads the files, and it asks `air-ide session list` for the Air sessions. It matches the Claude session id
+   in the file with a session, so the page can link a build to the session that started it.
+   Agents can also call its `facts` tool to get the builds as text.
+3. **The page** (`page.html`) is the tool window. It asks the server for the builds each second while one runs,
+   and every 5 seconds otherwise.
+
+Some details:
+
+- **Running tasks** are a guess. The API that the hook uses reports only finished tasks, so the hook lists the tasks
+  that did not finish but whose dependencies did.
+- **Lost builds** are builds whose Gradle daemon stopped before they ended. The file has the process id of the daemon,
+  and the server checks that this process is still alive.
+- **Limits:** the server keeps the newest 200 finished builds for up to 7 days, and the page shows up to 50 builds.
+  The server deletes older files when it reads the folder.
+- **Location** of the files: `%LOCALAPPDATA%\gradle-runs\runs` on Windows,
+  `~/Library/Application Support/gradle-runs/runs` on macOS and `~/.local/state/gradle-runs/runs`
+  (or `$XDG_STATE_HOME/gradle-runs/runs`) on Linux.
 
 ## Uninstall
 
