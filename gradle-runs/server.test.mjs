@@ -24,6 +24,7 @@ fixture("old", {state: "success", updatedAt: now - 8 * 24 * 3600 * 1000, started
 
 let server;
 let nextId = 1;
+let refreshes = 0;
 const waiting = new Map();
 const rpc = (method, params = {}) => new Promise((resolve) => {
   const id = nextId++;
@@ -39,6 +40,7 @@ before(() => {
   });
   createInterface({input: server.stdout}).on("line", (line) => {
     const message = JSON.parse(line);
+    if (message.method === "x-air-app/event") refreshes++;
     waiting.get(message.id)?.(message);
     waiting.delete(message.id);
   });
@@ -59,7 +61,7 @@ test("initialize answers x-air-app", async () => {
 
 test("tools/list gives hints on each tool", async () => {
   const {result} = await rpc("tools/list");
-  assert.deepEqual(result.tools.map((tool) => tool.name), ["runs", "open_session", "clear_finished", "install_hook", "uninstall_hook", "facts"]);
+  assert.deepEqual(result.tools.map((tool) => tool.name), ["runs", "open_session", "status", "open_run", "clear_finished", "install_hook", "uninstall_hook", "facts"]);
   for (const tool of result.tools) {
     assert.equal(typeof tool.annotations.readOnlyHint, "boolean", tool.name);
     assert.equal(typeof tool.annotations.destructiveHint, "boolean", tool.name);
@@ -86,6 +88,42 @@ test("facts describes the runs", async () => {
   assert.match(text, /^1 running, 3 finished/m);
   assert.match(text, /failed: :a:test/);
   assert.match(text, /running: :a:compileKotlin/);
+});
+
+test("status shows the running build, then only updates the data", async () => {
+  const [first] = (await call("status")).structuredContent.messages;
+  assert.equal(first.createSurface.dataModel.label, "kotlin 3/10");
+  assert.deepEqual(first.createSurface.dataModel.items.map((item) => item.group), ["Running", "Recent", "Recent", "Recent"]);
+  assert.deepEqual(first.createSurface.dataModel.items.map((item) => item.badge), [undefined, "lost", undefined, "failed"]);
+  const meta = {"x-air-app": {instance: "status:1", session: {status: "RENDERED", surface: {}}}};
+  const {result} = await rpc("tools/call", {name: "status", arguments: {}, _meta: meta});
+  assert.equal(result.structuredContent.messages[0].updateDataModel.value.label, "kotlin 3/10");
+});
+
+test("a change of a build refreshes the widget", async () => {
+  // Let the first refresh after the start pass.
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const before = refreshes;
+  fixture("live", {state: "running", startedAt: now - 1000, done: 4, running: [":a:compileKotlin"], runningCount: 1});
+  const end = Date.now() + 5000;
+  while (refreshes === before && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(refreshes > before);
+});
+
+test("status shortens the tasks", async () => {
+  const subtitle = async (tasks) => {
+    fixture("live", {state: "running", startedAt: now - 1000, running: [], tasks});
+    const [message] = (await call("status")).structuredContent.messages;
+    return message.createSurface.dataModel.items[0].subtitle;
+  };
+  assert.equal(await subtitle([":compiler:jvm.tests:test", "--tests", "org.example.Test*"]), "kotlin · jvm.tests:test · 3/10");
+  assert.equal(await subtitle([`:a:${"x".repeat(40)}:check`, ":b:test"]), "kotlin · check +1 · 3/10");
+  assert.equal(await subtitle([]), "kotlin · default tasks · 3/10");
+});
+
+test("open_run refuses a build without a session", async () => {
+  const answer = await rpc("tools/call", {name: "open_run", arguments: {id: "live"}});
+  assert.equal(answer.error.code, -32602);
 });
 
 test("open_session refuses a bad id", async () => {

@@ -3,13 +3,16 @@
 // stdout is the MCP protocol, so logs go to stderr.
 import {execFile} from "node:child_process";
 import {mkdir, readdir, readFile, rm, stat, writeFile} from "node:fs/promises";
-import {existsSync, readdirSync, statSync} from "node:fs";
+import {existsSync, readdirSync, statSync, watch} from "node:fs";
 import {homedir} from "node:os";
 import {basename, join} from "node:path";
 import {createInterface} from "node:readline";
 
 const PAGE = "ui://gradle-runs/main";
 const MIME = "text/html;profile=mcp-app";
+const A2UI = "ui://air/a2ui";
+const CATALOG = "https://jetbrains.com/air/genui/v2";
+const RECENT_IN_STATUS = 5;
 // How many runs the page and the facts show, and how many finished runs stay on disk.
 const MAX_RUNS = 50;
 const MAX_SAVED_RUNS = 200;
@@ -219,6 +222,66 @@ function describe(run) {
   return `- ${run.state}: gradle ${run.tasks.join(" ")} in ${run.project ?? "?"}${session}, ${progress}${now}${failed}`;
 }
 
+const STATE_ICONS = {running: "loader", success: "circle-check", failed: "circle-x"};
+const taskCount = (run) => run.total ? `${Math.min(run.done, run.total)}/${run.total}` : `${run.done} tasks`;
+
+// The longest row sets the width of the popup.
+const shorten = (text, max) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+
+// ":compiler:jvm.tests:test" gives "jvm.tests:test", or only "test" when the project name is long.
+function shortTask(path) {
+  const parts = path.split(":").filter(Boolean);
+  const withProject = parts.slice(-2).join(":");
+  return shorten(withProject.length <= 30 ? withProject : parts.at(-1), 30);
+}
+
+// The requested tasks without their options, such as "updateTestData +1". The tool window shows the whole command line.
+function shortTasks(args) {
+  const tasks = args.filter((arg, index) => !arg.startsWith("-") && args[index - 1] !== "--tests");
+  if (tasks.length === 0) return "default tasks";
+  return shortTask(tasks[0]) + (tasks.length > 1 ? ` +${tasks.length - 1}` : "");
+}
+
+// The data model of the status bar widget.
+function statusModel(runs) {
+  const running = runs.filter((run) => run.state === "running");
+  const recent = runs.filter((run) => run.state !== "running").slice(0, RECENT_IN_STATUS);
+  let label = "Gradle";
+  if (running.length === 1) label = `${running[0].project ?? "Gradle"} ${taskCount(running[0])}`;
+  else if (running.length > 1) label = `${running.length} builds ${running.map(taskCount).join(", ")}`;
+  const item = (run) => ({
+    id: run.id,
+    icon: STATE_ICONS[run.state] ?? "circle-help",
+    title: shorten(run.session?.title || "Unknown session", 50),
+    subtitle: [
+      run.project ?? "?",
+      run.state === "failed" && run.failed.length ? shortTask(run.failed[0]) : shortTasks(run.tasks),
+      run.state === "running" ? taskCount(run) : "",
+    ].filter(Boolean).join(" · "),
+    group: run.state === "running" ? "Running" : "Recent",
+    // The group and the icon tell the usual states, so only a problem gets a word.
+    ...(run.state === "failed" ? {badge: "failed", badgeVariant: "danger"} : run.state === "lost" ? {badge: "lost", badgeVariant: "warning"} : {}),
+    disabled: run.session === null,
+  });
+  return {label, icon: running.length ? "loader" : "hammer", items: [...running, ...recent].map(item)};
+}
+
+const STATUS_COMPONENTS = [
+  {id: "root", component: "Popover", trigger: "trigger", content: "menu"},
+  {id: "trigger", component: "Button", variant: "borderless", size: "xs", icon: {"@path": "/icon"}, label: {"@path": "/label"},
+    accessibility: {label: "Gradle builds of agents"}, action: {functionCall: {"@call": "appTool", args: {name: "status"}}}},
+  {id: "menu", component: "ActionList", items: {"@path": "/items"}, emptyText: "No Gradle builds of agents",
+    action: {functionCall: {"@call": "appTool", args: {name: "open_run", fromEvent: {id: "itemId"}}}}},
+];
+
+// A rendered view gets only the new data, so an open popup can stay open.
+function statusMessages(model, session) {
+  if (session?.status === "RENDERED" && session.surface) {
+    return [{version: "1.0", updateDataModel: {surfaceId: "gradle-status", path: "/", value: model}}];
+  }
+  return [{version: "1.0", createSurface: {surfaceId: "gradle-status", catalogId: CATALOG, components: STATUS_COMPONENTS, dataModel: model}}];
+}
+
 const tools = [
   {
     name: "runs",
@@ -230,6 +293,20 @@ const tools = [
     name: "open_session",
     description: "Opens the Air session that started a build.",
     inputSchema: {type: "object", properties: {resource: {type: "string"}}, required: ["resource"]},
+    annotations: {readOnlyHint: false, destructiveHint: false},
+    _meta: {ui: {visibility: ["app"]}},
+  },
+  {
+    name: "status",
+    description: "Shows the running builds in the status bar.",
+    inputSchema: {type: "object", properties: {}},
+    annotations: {readOnlyHint: true, destructiveHint: false},
+    _meta: {ui: {resourceUri: A2UI}},
+  },
+  {
+    name: "open_run",
+    description: "Opens the Air session that started the build with this id.",
+    inputSchema: {type: "object", properties: {id: {type: "string"}}, required: ["id"]},
     annotations: {readOnlyHint: false, destructiveHint: false},
     _meta: {ui: {visibility: ["app"]}},
   },
@@ -262,7 +339,7 @@ const tools = [
   },
 ];
 
-async function callTool(name, args) {
+async function callTool(name, args, meta) {
   switch (name) {
     case "runs":
       return result(await runsData());
@@ -272,6 +349,17 @@ async function callTool(name, args) {
       }
       await airIde(["session", "open", args.resource]);
       return result({opened: args.resource});
+    }
+    case "status": {
+      const view = meta?.["x-air-app"];
+      const model = statusModel((await runsData()).runs);
+      return {content: [{type: "text", text: model.label}], structuredContent: {title: "Gradle Runs", messages: statusMessages(model, view?.session)}};
+    }
+    case "open_run": {
+      const run = (await runsData()).runs.find((candidate) => candidate.id === args.id);
+      if (!run?.session) throw {code: -32602, message: `No session for the build ${args.id}.`};
+      await airIde(["session", "open", run.session.resource]);
+      return result({opened: run.session.resource});
     }
     case "clear_finished": {
       const dir = runsDir();
@@ -306,6 +394,7 @@ async function answer(method, params) {
   switch (method) {
     case "initialize": {
       const offered = params.capabilities?.experimental?.["x-air-app"] !== undefined;
+      if (offered) startStatusUpdates();
       return {
         protocolVersion: params.protocolVersion ?? "2025-06-18",
         capabilities: {tools: {}, resources: {}, ...(offered ? {experimental: {"x-air-app": {version: "1.0.0"}}} : {})},
@@ -318,7 +407,7 @@ async function answer(method, params) {
     case "tools/list":
       return {tools};
     case "tools/call":
-      return callTool(params.name, params.arguments ?? {});
+      return callTool(params.name, params.arguments ?? {}, params._meta);
     case "resources/list":
       return {resources: [{uri: PAGE, name: "Gradle Runs", mimeType: MIME}]};
     case "resources/read": {
@@ -332,6 +421,49 @@ async function answer(method, params) {
 }
 
 const send = (message) => process.stdout.write(`${JSON.stringify({jsonrpc: "2.0", ...message})}\n`);
+
+let updatesStarted = false;
+
+// Tells the status bar widget to call its tool again when the builds change.
+async function startStatusUpdates() {
+  if (updatesStarted) return;
+  updatesStarted = true;
+  let timer = null;
+  let shown = null;
+  const schedule = (delay) => {
+    if (timer !== null) return;
+    timer = setTimeout(update, delay);
+    timer.unref();
+  };
+  async function update() {
+    try {
+      const {runs, counts} = await runsData();
+      const status = JSON.stringify(statusModel(runs));
+      if (status !== shown) {
+        shown = status;
+        // Without an instance, because the widget outlives a restart of this process and does not call it again.
+        send({method: "x-air-app/event", params: {event: "refresh", payload: null}});
+      }
+      timer = null;
+      // A daemon that dies changes no file, so look again while a build runs.
+      if (counts.running) schedule(1000);
+    }
+    catch (error) {
+      timer = null;
+      console.error(error);
+    }
+  }
+  try {
+    await mkdir(runsDir(), {recursive: true});
+    const watcher = watch(runsDir(), () => schedule(500));
+    watcher.on("error", (error) => console.error(error));
+    watcher.unref();
+  }
+  catch (error) {
+    console.error(error);
+  }
+  schedule(500);
+}
 
 createInterface({input: process.stdin}).on("line", async (line) => {
   if (line.trim() === "") return;

@@ -1,6 +1,6 @@
 # Gradle Runs
 
-An Air app that shows the progress of the Gradle builds that agents start, in a tool window.
+An Air app that shows the progress of the Gradle builds that agents start, in a tool window and in the status bar.
 
 <img src="screenshot.png" width="360" alt="The Gradle Runs tool window with two running and three finished builds">
 
@@ -48,6 +48,9 @@ Gradle build + hook  --writes-->  JSON files  <--reads--  server.mjs  <--polls--
    Agents can also call its `facts` tool to get the builds as text.
 3. **The page** (`page.html`) is the tool window. It asks the server for the builds each second while one runs,
    and every 5 seconds otherwise.
+
+The **status bar widget** shows the progress of the running builds. A click opens a list of the running and the recent builds
+with their sessions, and a click on a build opens its session. The server gives the widget its content, and it tells the IDE to refresh it when a build changes.
 
 Some details:
 
