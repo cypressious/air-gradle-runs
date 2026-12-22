@@ -10,7 +10,9 @@ import {createInterface} from "node:readline";
 
 const PAGE = "ui://gradle-runs/main";
 const MIME = "text/html;profile=mcp-app";
+// How many runs the page and the facts show, and how many finished runs stay on disk.
 const MAX_RUNS = 50;
+const MAX_SAVED_RUNS = 200;
 const PRUNE_AFTER_MS = 7 * 24 * 3600 * 1000;
 const SESSIONS_TTL_MS = 10_000;
 const HOOK_NAME = "agent-build-progress.gradle";
@@ -146,7 +148,8 @@ async function readRuns() {
     return [];
   }
   const now = Date.now();
-  const runs = [];
+  const running = [];
+  const finished = [];
   for (const name of names) {
     const path = join(dir, name);
     if (name.endsWith(".tmp")) {
@@ -168,9 +171,12 @@ async function readRuns() {
       await rm(path, {force: true});
       continue;
     }
-    runs.push(run);
+    if (run.state === "running") running.push(run);
+    else finished.push({path, run});
   }
-  return runs;
+  finished.sort((a, b) => (b.run.startedAt ?? 0) - (a.run.startedAt ?? 0));
+  for (const {path} of finished.splice(MAX_SAVED_RUNS)) await rm(path, {force: true});
+  return [...running, ...finished.map(({run}) => run)];
 }
 
 const RUNNING_FIRST = (a, b) => (a.state === "running") === (b.state === "running") ? b.startedAt - a.startedAt : a.state === "running" ? -1 : 1;

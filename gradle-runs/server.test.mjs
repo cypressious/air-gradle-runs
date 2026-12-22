@@ -99,6 +99,20 @@ test("clear_finished keeps the running build", async () => {
   assert.deepEqual(readdirSync(dir), ["live.json"]);
 });
 
+test("runs keeps the running build and the newest 200 finished runs", async () => {
+  // The running build is the oldest, so only its state keeps it.
+  fixture("live", {state: "running", startedAt: now - 1_000_000});
+  for (let i = 0; i < 205; i++) fixture(`run-${i}`, {state: "success", endedAt: now, startedAt: now - i * 1000});
+  const data = (await call("runs")).structuredContent;
+  assert.deepEqual(data.counts, {running: 1, finished: 200});
+  assert.equal(data.runs.length, 50);
+  const names = new Set(readdirSync(dir));
+  assert.equal(names.size, 201);
+  assert.ok(names.has("live.json"));
+  assert.ok(names.has("run-199.json"));
+  assert.ok(!names.has("run-200.json"));
+});
+
 test("install_hook installs, detects an outdated copy and updates it", async () => {
   assert.equal((await call("runs")).structuredContent.hook.state, "missing");
   assert.equal((await call("install_hook")).structuredContent.hook.state, "installed");

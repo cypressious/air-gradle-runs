@@ -31,6 +31,8 @@ It reads those variables at execution time, so they are no configuration cache i
 So a build shows up only when its first task finishes: on a configuration cache miss, after configuration.
 Adding, updating or removing the hook invalidates the configuration cache once.
 
+The app keeps the newest 200 finished builds for up to 7 days, and it shows up to 50 builds.
+
 ## Uninstall
 
 Click **Uninstall hook** at the bottom of the tool window, then delete the app files.
